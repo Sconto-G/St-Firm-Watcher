@@ -1,12 +1,13 @@
-// ST-FIRM WATCHER - shared brain (v3)
-//  * Price ticks come STRAIGHT from Binance (websocket, ~100ms) in your own browser, so the HUD no longer
-//    waits on Render. The server still supplies structure (levels, sweeps, AI) once per second.
-//  * Tap the small badge under the price to SYNC the HUD to the price on your MT5 screen.
+// ST-FIRM WATCHER - shared brain (v4)
+//  * Price ticks come straight from Binance (websocket) in YOUR browser; the server supplies structure + paper book.
+//  * Tap the small badge under the price to SYNC the HUD to your MT5 SELL price (not while the market is closed).
+//  * Placeholders from the first design (fake broker names, 2.12 lots, TARGET LOCKED...) are bound to live state.
 //  * Safe on every page: missing elements are skipped, never thrown.
 const API_BASE = "https://st-firm-backend.onrender.com";
 const WS_URLS = ["wss://stream.binance.com:9443/ws/paxgusdt@bookTicker",
                  "wss://stream.binance.com:443/ws/paxgusdt@bookTicker"];
 const LS_OFFSET = "stfirm_offset", LS_TOKEN = "stfirm_token";
+const WS_QUIET_MS = 180000;                 // a quiet market is normal; only a closed socket counts as dead
 
 // ---------- helpers
 const $all = (id) => document.querySelectorAll(`[id="${id}"]`);          // also catches duplicate ids
@@ -30,13 +31,15 @@ setInterval(updateEATClock, 1000);
 updateEATClock();
 
 // ---------- 2. STATE
-const ws = { bid: null, ts: 0, sock: null, tries: 0 };
+const ws = { bid: null, ask: null, ts: 0, sock: null, tries: 0 };
 let lastServer = null;                      // last good /market response
 let localOffset = (() => { const v = parseFloat(store.get(LS_OFFSET)); return Number.isFinite(v) ? v : null; })();
 let lastShown = null, lastRender = 0, resynced = false;
 
-const wsFresh = () => ws.bid !== null && (Date.now() - ws.ts) < 5000;
+const wsOpen = () => !!(ws.sock && ws.sock.readyState === 1);
+const wsFresh = () => ws.bid !== null && wsOpen() && (Date.now() - ws.ts) < WS_QUIET_MS;
 const srvFeed = () => (lastServer && lastServer.feed) ? lastServer.feed : null;
+const marketClosed = () => !!(lastServer && lastServer.market_open === false);
 
 function activeOffset() {
     if (localOffset !== null) return localOffset;                       // your MT5 sync wins
@@ -54,7 +57,10 @@ function connectWS() {
         try {
             const d = JSON.parse(ev.data);
             const bid = parseFloat(d.b);
-            if (Number.isFinite(bid)) { ws.bid = bid; ws.ts = Date.now(); ws.tries = 0; scheduleRender(); }
+            if (Number.isFinite(bid)) {
+                ws.bid = bid; ws.ask = parseFloat(d.a); ws.ts = Date.now(); ws.tries = 0;
+                scheduleRender();
+            }
         } catch (e) { /* ignore bad frame */ }
     };
     sock.onclose = scheduleReconnect;
@@ -86,7 +92,12 @@ function showFeed(label, color, title) {
 
 function currentPrice() {
     if (wsFresh()) return { price: ws.bid + activeOffset(), live: true };
-    if (lastServer && lastServer.feed && lastServer.feed.ok) return { price: parseFloat(lastServer.current_price), live: false };
+    const f = srvFeed();
+    if (f && f.ok) {
+        // server price + YOUR sync (the server may not know it) - never show an unsynced price under a SYNCED badge
+        if (localOffset !== null && f.raw_price != null) return { price: f.raw_price + localOffset, live: false };
+        return { price: parseFloat(lastServer.current_price), live: false };
+    }
     return null;
 }
 
@@ -110,7 +121,11 @@ function renderPrice() {
     if (lastShown !== null && cp.price !== lastShown) flash(cp.price > lastShown);
     lastShown = cp.price;
 
-    if (localOffset !== null) showFeed('SYNCED' + bolt, '#56e5a9', `Aligned to your MT5 (offset ${localOffset.toFixed(2)}). Tap to re-sync.`);
+    const hasToken = !!store.get(LS_TOKEN);
+    if (marketClosed()) showFeed('MKT CLOSED' + bolt, '#ffc174', 'Broker market is closed: its price is frozen. Do not sync now. Prices shown are the gold token (PAXG), which trades 24/7.');
+    else if (localOffset !== null) showFeed((hasToken ? 'SYNCED' : 'SYNCED·SCREEN') + bolt, '#56e5a9',
+        hasToken ? `Aligned to your MT5 (offset ${localOffset.toFixed(2)}). Tap to re-sync.`
+                 : 'Aligned on this screen only. The server (AI + levels) still sees a proxy: tap again and paste your ADMIN_TOKEN.');
     else if (f && f.calibrated) showFeed('LIVE' + bolt, '#56e5a9', `Auto-aligned to spot (offset ${f.offset}). Tap to sync to your MT5.`);
     else showFeed('PROXY' + bolt, '#ffc174', 'Gold-token price, not exact XAUUSD. TAP to sync to the price on your MT5.');
 }
@@ -122,14 +137,14 @@ function scheduleRender() {
 }
 
 // ---------- 5. SYNC TO YOUR BROKER (MT5)
-async function pushOffset(offset) {
+async function pushOffset(offset, force) {
     const token = store.get(LS_TOKEN);
     if (!token) return { status: 'no-token' };
     try {
         const r = await fetch(`${API_BASE}/api/v1/sync`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', 'X-Admin-Token': token },
-            body: JSON.stringify(offset === null ? { clear: true } : { offset })
+            body: JSON.stringify(offset === null ? { clear: true } : { offset, force: !!force })
         });
         if (r.status === 401) store.del(LS_TOKEN);
         return await r.json();
@@ -140,6 +155,11 @@ async function syncToBroker() {
     const f = srvFeed();
     const live = wsFresh() ? ws.bid : (f && f.raw_price != null ? f.raw_price : null);
     if (live === null) { alert('No live price yet. Wait a second and tap again.'); return; }
+    let force = false;
+    if (marketClosed()) {
+        if (!confirm('The broker market is CLOSED, so your MT5 price is frozen. Syncing now will be wrong when it reopens. Sync anyway?')) return;
+        force = true;
+    }
     const txt = prompt('Type the SELL price you see on your MT5 right now (example 3650.83).\nType CLEAR to remove the sync.');
     if (txt === null) return;
     if (txt.trim().toUpperCase() === 'CLEAR') {
@@ -152,17 +172,95 @@ async function syncToBroker() {
     localOffset = off; store.set(LS_OFFSET, String(off));
     renderPrice();
     if (!store.get(LS_TOKEN)) {
-        const tok = prompt('Optional: paste your ADMIN_TOKEN so the server levels use the same sync. Cancel = this screen only.');
+        const tok = prompt('Paste your ADMIN_TOKEN so the server (levels + AI) uses the same sync. Cancel = this screen only.');
         if (tok && tok.trim()) store.set(LS_TOKEN, tok.trim());
     }
-    const res = await pushOffset(off);
+    const res = await pushOffset(off, force);
     if (res && res.status === 'ok') showFeed('SYNCED ✓', '#56e5a9', 'Screen and server are aligned to your MT5.');
+    else if (res && res.status === 'error' && res.message) alert(res.message);
 }
 
-// ---------- 6. SERVER DATA (structure, levels, AI)
+// ---------- 6. PLACEHOLDER BINDING (design leftovers -> live state)
+const paperOf = () => (lastServer && lastServer.paper) ? lastServer.paper : null;
+const plannedLots = () => {
+    const ex = lastServer && lastServer.execution;
+    return ex && ex.lots > 0 ? ex.lots : 0;
+};
+const isSynced = () => localOffset !== null || (srvFeed() && srvFeed().calibrated);
+const feedLive = () => wsFresh() || !!(srvFeed() && srvFeed().ok);
+
+function classify(el, t) {
+    if (el.__stf) return el.__stf;
+    let k = null;
+    const leaf = !el.children || el.children.length === 0;
+    if (leaf) {
+        if (/^TARGET LOCKED$/.test(t)) k = 'target';
+        else if (/^MT5 CONNECTED$/.test(t)) k = 'conn';
+        else if (/^MT5 CONNECTED.*PEPPERSTONE/i.test(t)) k = 'connLong';
+        else if (/^•?\s*PEPPERSTONE/i.test(t)) k = 'connDetail';
+        else if (/^\[ V8 MAINFRAME: ACTIVE \]$/.test(t)) k = 'server';
+        else if (/^PAYLOAD:\s*[\d.]+\s*LOTS$/i.test(t)) k = 'payload';
+        else if (/LOTS @ (BID|ASK)/i.test(t)) k = /BID/i.test(t) ? 'cannonSell' : 'cannonBuy';
+        else if (/^TRANSMITTING MT5 FIX PACKET/i.test(t)) k = 'transmit';
+        else if (/^\d+\.\d+c$/.test(t) && el.parentElement && /^SPREAD/i.test((el.parentElement.textContent || '').trim())) k = 'spread';
+    } else if (/^RISK [\d.]+% \/\/ MARGIN:/.test(t) && t.length < 80) k = 'riskLine';
+    if (k) el.__stf = k;
+    return k;
+}
+
+function bindLeftovers() {
+    const m = lastServer, f = srvFeed(), p = paperOf();
+    const levelsOk = !!(m && m.range_ready && m.liquidity_matrix && m.liquidity_matrix.buyside.price > 0 && m.liquidity_matrix.sellside.price > 0);
+    const src = wsFresh() ? 'binance-ws' : (f && f.source) || '--';
+    const lots = plannedLots();
+    const spread = (ws.ask !== null && ws.bid !== null && wsFresh()) ? (ws.ask - ws.bid) : null;
+    const render = {
+        target: () => ({ txt: levelsOk ? 'TARGET LOCKED' : 'NO LEVELS YET', op: levelsOk ? '1' : '0.45' }),
+        conn: () => ({ txt: feedLive() ? 'FEED LIVE' : 'NO FEED' }),
+        connDetail: () => ({ txt: `• ${src} · ${isSynced() ? 'SYNCED' : 'PROXY'}` }),
+        connLong: () => ({ txt: `FEED ${feedLive() ? 'LIVE' : 'DOWN'} • ${src} • ${isSynced() ? 'SYNCED' : 'PROXY'}` }),
+        server: () => ({ txt: m ? '[ SERVER: ACTIVE ]' : '[ SERVER: OFFLINE ]' }),
+        spread: () => ({ txt: spread === null ? '--' : spread.toFixed(2) }),
+        payload: () => ({ txt: lots > 0 ? `PAYLOAD: ${lots.toFixed(2)} LOTS · PAPER` : 'PAYLOAD: NO SETUP' }),
+        riskLine: () => ({ txt: p ? `RISK CAP ${p.daily_risk_cap_pct}% // USED ${p.daily_risk_used_pct}% // PAPER $${p.equity}` : 'RISK CAP 1.0% // waiting for server' }),
+        cannonSell: () => ({ txt: 'PAPER MODE • NO ORDER WILL BE SENT' }),
+        cannonBuy: () => ({ txt: 'PAPER MODE • NO ORDER WILL BE SENT' }),
+        transmit: () => ({ txt: 'EXECUTION OFF — NO ORDER SENT' })
+    };
+    document.querySelectorAll('span,div,button').forEach(el => {
+        const t = (el.textContent || '').trim();
+        const k = classify(el, t);
+        if (!k || !render[k]) return;
+        const r = render[k]();
+        if (el.textContent !== r.txt) el.textContent = r.txt;
+        if (r.op !== undefined && el.style) el.style.opacity = r.op;
+    });
+}
+
+// the original cannons posted a hard-coded 2.12 lots: execution is OFF, so say so instead of "transmitting"
+window.fireMissile = async function (direction) {
+    alert(`OVERLORD: execution is OFF (paper mode). No ${direction} order was sent.`);
+};
+
+// pages that are still design mock-ups must not look like live data
+function addDemoBanner() {
+    try {
+        if (!/(engines|campaign|recovery)/i.test(location.pathname || '')) return;
+        if (document.getElementById('demo-banner')) return;
+        const b = document.createElement('div');
+        b.id = 'demo-banner';
+        b.textContent = 'DEMO LAYOUT — numbers on this page are placeholders, not live data';
+        b.style.cssText = 'position:fixed;left:8px;right:8px;bottom:68px;z-index:60;padding:5px 8px;border-radius:6px;' +
+            'background:rgba(147,0,10,.92);color:#ffdad6;font:700 9px/12px "JetBrains Mono",monospace;text-align:center;pointer-events:none;';
+        (document.body || document.documentElement).appendChild(b);
+    } catch (e) { /* ignore */ }
+}
+
+// ---------- 7. SERVER DATA (structure, levels, AI)
 const SESSION_NAMES = {
     ASIAN_JUDAS_WINDOW: "ASIA", DOCK_1_RECOVERY_WINDOW: "ASIA REC", LONDON_OPEN_MACRO: "LONDON",
-    NY_OPEN_MACRO: "NEW YORK", PM_DISTRIBUTION_WALL: "PM DIST", HIBERNATION: "OFF-HRS"
+    NY_OPEN_MACRO: "NEW YORK", PM_DISTRIBUTION_WALL: "PM DIST", HIBERNATION: "OFF-HRS",
+    HARD_LOCK: "LOCK", MARKET_CLOSED: "CLOSED"
 };
 let inFlight = false, failStreak = 0;
 
@@ -171,6 +269,7 @@ function applyOffline() {
     renderPrice();                                         // the browser websocket may still be live
     setText('active-session-text', wsFresh() ? 'NO SERVER' : (failStreak > 2 ? 'WAKING...' : 'OFFLINE'));
     if (!wsFresh()) showFeed('NO LINK', '#ffb4ab', 'Backend not answering (Render may be waking up, ~30-60s).');
+    bindLeftovers();
 }
 
 function applyData(data) {
@@ -212,7 +311,7 @@ function applyData(data) {
         setText('exec-tp', data.execution.tp.toFixed(2));
         if (deck) deck.classList.add(...glow);
     } else {
-        setText('exec-grade', 'SCANNING...');
+        setText('exec-grade', (data.execution && data.execution.grade && data.execution.grade !== 'WAITING') ? data.execution.grade : 'SCANNING...');
         setText('exec-entry', '----.--'); setText('exec-sl', '----.--'); setText('exec-tp', '----.--');
         if (deck) deck.classList.remove(...glow);
     }
@@ -228,8 +327,9 @@ function applyData(data) {
                 : "text-sm font-bold text-white mt-1";
         }
     }
+    bindLeftovers();
     // after a Render restart the server forgets your MT5 sync: re-send it once per page load
-    if (!resynced && localOffset !== null && store.get(LS_TOKEN) &&
+    if (!resynced && localOffset !== null && store.get(LS_TOKEN) && data.market_open !== false &&
         (feed.manual !== true || Math.abs((feed.offset || 0) - localOffset) > 0.02)) {
         resynced = true;
         pushOffset(localOffset);
@@ -256,6 +356,7 @@ async function fetchMarketData() {
     }
 }
 
+addDemoBanner();
 connectWS();
 setInterval(fetchMarketData, 1000);
 setInterval(renderPrice, 1000);              // keeps the badge honest when the websocket goes quiet
