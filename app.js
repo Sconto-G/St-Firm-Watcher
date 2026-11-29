@@ -1,4 +1,4 @@
-// ST-FIRM WATCHER - shared brain (v4)
+// ST-FIRM WATCHER - shared brain (v5)
 //  * Price ticks come straight from Binance (websocket) in YOUR browser; the server supplies structure + paper book.
 //  * Tap the small badge under the price to SYNC the HUD to your MT5 SELL price (not while the market is closed).
 //  * Placeholders from the first design (fake broker names, 2.12 lots, TARGET LOCKED...) are bound to live state.
@@ -210,12 +210,14 @@ function classify(el, t) {
 
 function bindLeftovers() {
     const m = lastServer, f = srvFeed(), p = paperOf();
-    const levelsOk = !!(m && m.range_ready && m.liquidity_matrix && m.liquidity_matrix.buyside.price > 0 && m.liquidity_matrix.sellside.price > 0);
+    const hasLv = !!(m && m.liquidity_matrix && m.liquidity_matrix.buyside.price > 0 && m.liquidity_matrix.sellside.price > 0);
+    const levelsOk = !!(m && m.range_ready && hasLv);
+    const staleLv = !!(m && m.levels_note && hasLv);
     const src = wsFresh() ? 'binance-ws' : (f && f.source) || '--';
     const lots = plannedLots();
     const spread = (ws.ask !== null && ws.bid !== null && wsFresh()) ? (ws.ask - ws.bid) : null;
     const render = {
-        target: () => ({ txt: levelsOk ? 'TARGET LOCKED' : 'NO LEVELS YET', op: levelsOk ? '1' : '0.45' }),
+        target: () => ({ txt: levelsOk ? 'TARGET LOCKED' : (staleLv ? 'LAST-SESSION LEVELS' : 'NO LEVELS YET'), op: levelsOk ? '1' : (staleLv ? '0.7' : '0.45') }),
         conn: () => ({ txt: feedLive() ? 'FEED LIVE' : 'NO FEED' }),
         connDetail: () => ({ txt: `• ${src} · ${isSynced() ? 'SYNCED' : 'PROXY'}` }),
         connLong: () => ({ txt: `FEED ${feedLive() ? 'LIVE' : 'DOWN'} • ${src} • ${isSynced() ? 'SYNCED' : 'PROXY'}` }),
@@ -277,7 +279,7 @@ function applyData(data) {
     const feed = data.feed || {};
     const live = feed.ok === true;
     renderPrice();
-    setText('macro-state-text', data.macro_state || '');
+    setText('macro-state-text', (data.macro_state || '') + (data.levels_note ? ' · LAST SESSION' : ''));
     setText('active-session-text', (live || wsFresh()) ? (SESSION_NAMES[data.macro_state] || data.macro_state) : 'NO FEED');
     if (!live && !wsFresh()) showFeed('NO FEED', '#ffb4ab', 'Server has no fresh price from any source.');
 
@@ -311,7 +313,13 @@ function applyData(data) {
         setText('exec-tp', data.execution.tp.toFixed(2));
         if (deck) deck.classList.add(...glow);
     } else {
-        setText('exec-grade', (data.execution && data.execution.grade && data.execution.grade !== 'WAITING') ? data.execution.grade : 'SCANNING...');
+        const g = data.gate || {};
+        let gradeTxt = (data.execution && data.execution.grade && data.execution.grade !== 'WAITING') ? data.execution.grade : 'SCANNING...';
+        if (g.state === 'REVIEW') gradeTxt = 'AI REVIEW…';
+        else if (g.state === 'APPROVED') gradeTxt = 'APPROVED';
+        else if (g.state === 'VETO' || g.state === 'TIMEOUT') gradeTxt = 'LOCKED · ' + String(g.reason || g.state).slice(0, 26);
+        setText('exec-grade', gradeTxt);
+        $all('exec-grade').forEach(el => { el.title = g.reason || ''; });
         setText('exec-entry', '----.--'); setText('exec-sl', '----.--'); setText('exec-tp', '----.--');
         if (deck) deck.classList.remove(...glow);
     }
@@ -321,7 +329,8 @@ function applyData(data) {
         const decEl = document.getElementById('ai-decision');
         if (decEl) {
             const d = String(data.ai_briefing.decision || 'WAIT');
-            decEl.textContent = d;
+            const prov = data.ai_briefing.provider;
+            decEl.textContent = d + (prov ? ' · ' + String(prov).toUpperCase() : '');
             decEl.className = d.includes('BUY') ? "text-sm font-bold text-[#4cd7f6] mt-1 drop-shadow-[0_0_8px_rgba(76,215,246,0.5)]"
                 : d.includes('SELL') ? "text-sm font-bold text-[#ffb4ab] mt-1 drop-shadow-[0_0_8px_rgba(255,180,171,0.5)]"
                 : "text-sm font-bold text-white mt-1";
